@@ -2506,6 +2506,191 @@ test_driver_identify_suspend_while_idle (void)
 }
 
 static void
+test_driver_close_cb (FpDevice     *device,
+                      GAsyncResult *res,
+                      gpointer      user_data)
+{
+  GError **out = user_data;
+  g_autoptr(GError) error = NULL;
+
+  /* A marker error, so the caller can tell "finished fine" from "not yet". */
+  if (fp_device_close_finish (device, res, &error))
+    *out = g_error_new_literal (G_IO_ERROR, G_IO_ERROR_NONE, "closed");
+  else
+    *out = g_steal_pointer (&error);
+}
+
+static void
+test_driver_close_while_suspended (void)
+{
+  g_autoptr(FpAutoResetClass) dev_class = auto_reset_device_class ();
+  g_autoptr(FpAutoCloseDevice) device = NULL;
+  g_autoptr(GError) error = NULL;
+  g_autoptr(GError) close_result = NULL;
+  g_autoptr(GError) second_close_error = NULL;
+  FpiDeviceFake *fake_dev;
+
+  device = g_object_new (FPI_TYPE_DEVICE_FAKE, NULL);
+  fake_dev = FPI_DEVICE_FAKE (device);
+
+  g_assert_true (fp_device_open_sync (device, NULL, NULL));
+
+  fp_device_suspend_sync (device, NULL, &error);
+  g_assert_no_error (error);
+
+  /* The close waits for the resume instead of failing. */
+  fake_dev->last_called_function = NULL;
+  fp_device_close (device, NULL, (GAsyncReadyCallback) test_driver_close_cb, &close_result);
+  while (g_main_context_iteration (NULL, FALSE))
+    continue;
+  g_assert_null (close_result);
+  g_assert_null (fake_dev->last_called_function);
+  g_assert_true (fp_device_is_open (device));
+
+  /* Only one can wait. */
+  fp_device_close_sync (device, NULL, &second_close_error);
+  g_assert_error (second_close_error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_BUSY);
+
+  fp_device_resume_sync (device, NULL, &error);
+  g_assert_no_error (error);
+
+  while (close_result == NULL)
+    g_main_context_iteration (NULL, TRUE);
+
+  g_assert_error (close_result, G_IO_ERROR, G_IO_ERROR_NONE);
+  g_assert (fake_dev->last_called_function == dev_class->close);
+  g_assert_false (fp_device_is_open (device));
+
+  /* And the device can be opened again. */
+  g_assert_true (fp_device_open_sync (device, NULL, NULL));
+}
+
+static void
+test_driver_close_after_failed_suspend (void)
+{
+  g_autoptr(FpAutoResetClass) dev_class = auto_reset_device_class ();
+  g_autoptr(MatchCbData) identify_data = g_new0 (MatchCbData, 1);
+  g_autoptr(GPtrArray) prints = NULL;
+  g_autoptr(FpAutoCloseDevice) device = NULL;
+  g_autoptr(GError) error = NULL;
+  g_autoptr(GError) close_result = NULL;
+  void (*orig_identify) (FpDevice *device);
+  FpiDeviceFake *fake_dev;
+
+  device = g_object_new (FPI_TYPE_DEVICE_FAKE, NULL);
+  fake_dev = FPI_DEVICE_FAKE (device);
+  orig_identify = dev_class->identify;
+  dev_class->identify = fake_device_stub_identify;
+
+  prints = make_fake_prints_gallery (device, 5);
+
+  g_assert_true (fp_device_open_sync (device, NULL, NULL));
+
+  /* What a driver without suspend support does to a running identify. */
+  fake_dev->ret_error = fpi_device_error_new (FP_DEVICE_ERROR_GENERAL);
+  fake_dev->ret_print = make_fake_print (device, NULL);
+  fp_device_identify (device, prints, NULL, NULL, NULL, NULL,
+                      (GAsyncReadyCallback) test_driver_identify_cb, identify_data);
+  while (g_main_context_iteration (NULL, FALSE))
+    continue;
+
+  fpi_device_add_timeout (device, 0, (FpTimeoutFunc) orig_identify, NULL, NULL);
+  fake_dev->ret_suspend = fpi_device_error_new (FP_DEVICE_ERROR_NOT_SUPPORTED);
+  fp_device_suspend_sync (device, NULL, &error);
+  fake_dev->ret_error = NULL;
+  g_assert_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_NOT_SUPPORTED);
+  g_clear_error (&error);
+  g_assert_error (identify_data->error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_BUSY);
+
+  /* The client gives up on its operation and releases the device. */
+  fake_dev->last_called_function = NULL;
+  fp_device_close (device, NULL, (GAsyncReadyCallback) test_driver_close_cb, &close_result);
+  while (g_main_context_iteration (NULL, FALSE))
+    continue;
+  g_assert_null (close_result);
+  g_assert_true (fp_device_is_open (device));
+
+  fp_device_resume_sync (device, NULL, &error);
+  g_assert_no_error (error);
+
+  while (close_result == NULL)
+    g_main_context_iteration (NULL, TRUE);
+
+  g_assert_error (close_result, G_IO_ERROR, G_IO_ERROR_NONE);
+  g_assert (fake_dev->last_called_function == dev_class->close);
+  g_assert_false (fp_device_is_open (device));
+}
+
+static void
+test_driver_close_while_suspended_removed (void)
+{
+  g_autoptr(FpAutoResetClass) dev_class = auto_reset_device_class ();
+  g_autoptr(FpAutoCloseDevice) device = NULL;
+  g_autoptr(GError) error = NULL;
+  g_autoptr(GError) close_result = NULL;
+  FpiDeviceFake *fake_dev;
+
+  device = g_object_new (FPI_TYPE_DEVICE_FAKE, NULL);
+  fake_dev = FPI_DEVICE_FAKE (device);
+
+  g_assert_true (fp_device_open_sync (device, NULL, NULL));
+
+  fp_device_suspend_sync (device, NULL, &error);
+  g_assert_no_error (error);
+
+  fake_dev->last_called_function = NULL;
+  fp_device_close (device, NULL, (GAsyncReadyCallback) test_driver_close_cb, &close_result);
+  while (g_main_context_iteration (NULL, FALSE))
+    continue;
+  g_assert_null (close_result);
+
+  /* The device goes away during suspend: the resume fails, the close still runs. */
+  fpi_device_remove (device);
+  fp_device_resume_sync (device, NULL, &error);
+  g_assert_error (error, FP_DEVICE_ERROR, FP_DEVICE_ERROR_REMOVED);
+
+  while (close_result == NULL)
+    g_main_context_iteration (NULL, TRUE);
+
+  g_assert_error (close_result, FP_DEVICE_ERROR, FP_DEVICE_ERROR_REMOVED);
+  g_assert (fake_dev->last_called_function == dev_class->close);
+  g_assert_false (fp_device_is_open (device));
+}
+
+static void
+test_driver_close_while_suspended_cancelled (void)
+{
+  g_autoptr(FpAutoResetClass) dev_class = auto_reset_device_class ();
+  g_autoptr(FpAutoCloseDevice) device = NULL;
+  g_autoptr(GCancellable) cancellable = g_cancellable_new ();
+  g_autoptr(GError) error = NULL;
+  g_autoptr(GError) close_result = NULL;
+  FpiDeviceFake *fake_dev;
+
+  device = g_object_new (FPI_TYPE_DEVICE_FAKE, NULL);
+  fake_dev = FPI_DEVICE_FAKE (device);
+
+  g_assert_true (fp_device_open_sync (device, NULL, NULL));
+
+  fp_device_suspend_sync (device, NULL, &error);
+  g_assert_no_error (error);
+
+  fake_dev->last_called_function = NULL;
+  fp_device_close (device, cancellable, (GAsyncReadyCallback) test_driver_close_cb, &close_result);
+  g_cancellable_cancel (cancellable);
+
+  fp_device_resume_sync (device, NULL, &error);
+  g_assert_no_error (error);
+
+  while (close_result == NULL)
+    g_main_context_iteration (NULL, TRUE);
+
+  g_assert_error (close_result, G_IO_ERROR, G_IO_ERROR_CANCELLED);
+  g_assert_null (fake_dev->last_called_function);
+  g_assert_true (fp_device_is_open (device));
+}
+
+static void
 test_driver_identify_warmup_cooldown (void)
 {
   g_autoptr(FpAutoResetClass) dev_class = auto_reset_device_class ();
@@ -3662,6 +3847,10 @@ main (int argc, char *argv[])
   g_test_add_func ("/driver/open/error", test_driver_open_error);
   g_test_add_func ("/driver/close", test_driver_close);
   g_test_add_func ("/driver/close/error", test_driver_close_error);
+  g_test_add_func ("/driver/close/while_suspended", test_driver_close_while_suspended);
+  g_test_add_func ("/driver/close/after_failed_suspend", test_driver_close_after_failed_suspend);
+  g_test_add_func ("/driver/close/while_suspended_removed", test_driver_close_while_suspended_removed);
+  g_test_add_func ("/driver/close/while_suspended_cancelled", test_driver_close_while_suspended_cancelled);
   g_test_add_func ("/driver/enroll", test_driver_enroll);
   g_test_add_func ("/driver/enroll/error", test_driver_enroll_error);
   g_test_add_func ("/driver/enroll/error/no_print", test_driver_enroll_error_no_print);

@@ -888,6 +888,23 @@ fp_device_open_finish (FpDevice     *device,
   return g_task_propagate_boolean (G_TASK (result), error);
 }
 
+static void
+run_deferred_close (FpDevice *device)
+{
+  g_autoptr(GTask) task = NULL;
+  FpDevicePrivate *priv = fp_device_get_instance_private (device);
+
+  task = g_steal_pointer (&priv->deferred_close_task);
+  if (!task || g_task_return_error_if_cancelled (task))
+    return;
+
+  priv->current_action = FPI_DEVICE_ACTION_CLOSE;
+  priv->current_task = g_steal_pointer (&task);
+  setup_task_cancellable (device);
+
+  FP_DEVICE_GET_CLASS (device)->close (device);
+}
+
 /**
  * fp_device_close:
  * @device: a #FpDevice
@@ -898,6 +915,9 @@ fp_device_open_finish (FpDevice     *device,
  * Start an asynchronous operation to close the device. The callback will
  * be called once the operation has finished. Retrieve the result with
  * fp_device_close_finish().
+ *
+ * If the device is suspended, the close waits for fp_device_resume() and the
+ * callback is only called after that.
  */
 void
 fp_device_close (FpDevice           *device,
@@ -919,10 +939,21 @@ fp_device_close (FpDevice           *device,
       return;
     }
 
-  if (priv->current_task || priv->is_suspended)
+  if (priv->current_task || priv->deferred_close_task)
     {
       g_task_return_error (task,
                            fpi_device_error_new (FP_DEVICE_ERROR_BUSY));
+      return;
+    }
+
+  /* Refusing would leave the device open with nobody left to close it: the
+   * client is going away, and the driver may have nothing to do at suspend.
+   * Run the close on resume instead, when it can reach the device again. */
+  if (priv->is_suspended)
+    {
+      g_debug ("Device is suspended, closing it on resume");
+      priv->deferred_close_task = g_steal_pointer (&task);
+      priv->run_deferred_close = run_deferred_close;
       return;
     }
 
@@ -973,7 +1004,8 @@ fp_device_close_finish (FpDevice     *device,
  * code of #FP_DEVICE_ERROR_BUSY before the suspend async routine finishes.
  *
  * Any operation started while the device is suspended will fail with
- * #FP_DEVICE_ERROR_BUSY, this includes calls to open or close the device.
+ * #FP_DEVICE_ERROR_BUSY, this includes calls to open the device. Closing the
+ * device is the exception: fp_device_close() waits until the device is resumed.
  */
 void
 fp_device_suspend (FpDevice           *device,
@@ -1062,6 +1094,9 @@ fp_device_resume (FpDevice           *device,
     {
       g_task_return_error (task,
                            fpi_device_error_new (FP_DEVICE_ERROR_REMOVED));
+      /* Nothing will resume it, but a waiting close must still finish. */
+      priv->is_suspended = FALSE;
+      run_deferred_close (device);
       return;
     }
 

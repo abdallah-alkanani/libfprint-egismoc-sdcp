@@ -91,6 +91,11 @@ typedef struct
   GTask  *suspend_resume_task;
   GError *suspend_error;
 
+  /* A close requested while suspended, and how to start it. fpi-device.c can't
+   * call into fp-device.c, which is the other side of the library split. */
+  GTask  *deferred_close_task;
+  void    (*run_deferred_close) (FpDevice *device);
+
   /* Device temperature model information and state */
   GSource      *temp_timeout;
   FpTemperature temp_current;

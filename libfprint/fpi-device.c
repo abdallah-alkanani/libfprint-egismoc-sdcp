@@ -1894,6 +1894,9 @@ fpi_device_resume_complete (FpDevice *device,
     g_task_return_error (task, error);
   else
     g_task_return_boolean (task, TRUE);
+
+  if (priv->deferred_close_task)
+    priv->run_deferred_close (device);
 }
 
 /**
